@@ -291,7 +291,7 @@ end
 function descriptor()
     return {
         title = "LyricSub",
-        version = "1.1.0",
+        version = "1.2.0",
         author = "AkshuAgrwl",
         url = 'https://github.com/AkshuAgrwl/LyricSub',
         description = "A VLC Media Player extension that automatically fetches and injects synchronized lyrics via LRCLIB as subtitles.",

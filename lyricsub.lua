@@ -4,7 +4,58 @@
 -- the Free Software Foundation.
 local current_target_item = nil
 local last_fetched_item = nil
+local is_playing = false
 local log_file_path = ""
+
+-- Values of VLC 3's input_state_e, passed to playing_changed()
+local INPUT_STATE_PLAYING = 2
+local INPUT_STATE_END = 4
+
+local JSON_ESCAPES = {
+    ['"'] = '"',
+    ["\\"] = "\\",
+    ["/"] = "/",
+    n = "\n",
+    r = "",
+    t = " ",
+    b = "",
+    f = "",
+    u = "\\u"
+}
+
+local function json_string_field(json, key)
+    local _, open_quote = json:find('"' .. key .. '"%s*:%s*"')
+    if not open_quote then
+        return nil
+    end
+    local pos = json:find('["\\]', open_quote + 1)
+    while pos and json:sub(pos, pos) == "\\" do
+        pos = json:find('["\\]', pos + 2)
+    end
+    if not pos or pos == open_quote + 1 then
+        return nil
+    end
+    return (json:sub(open_quote + 1, pos - 1):gsub("\\(.)", JSON_ESCAPES))
+end
+
+local function is_complete_json(data)
+    local structure = data:gsub("\\.", ""):gsub('"[^"]*"', ""):gsub('".*$', "")
+    local _, open_braces = structure:gsub("{", "")
+    local _, close_braces = structure:gsub("}", "")
+    return open_braces > 0 and open_braces == close_braces
+end
+
+local function split_artist_title(name)
+    local filename = name:gsub("^(.+)%.%w+$", "%1")
+    local artist, title = filename:match("^(.-)%s+%-%s+(.+)$")
+    if not artist then
+        artist, title = filename:match("^(.-)%-(.*)$")
+    end
+    if not artist then
+        return "", filename
+    end
+    return trim(artist), trim(title)
+end
 
 function descriptor()
     return {
@@ -93,12 +144,11 @@ function activate()
 end
 
 function close()
-    deactivate()
+    vlc.deactivate()
 end
 
 function deactivate()
     log_msg("INFO", "=== LyricSub Deactivated ===")
-    vlc.deactivate()
     return true
 end
 
@@ -184,15 +234,11 @@ function create_and_inject_srt(path, plain_lyrics, synced_lyrics, fallback_msg)
         srt_content = srt_content .. seconds_to_srt_time(2) .. " --> " .. seconds_to_srt_time(8) .. "\r\n"
         srt_content = srt_content .. display_text .. "\r\n\r\n"
     else
-        if not plain_lyrics or plain_lyrics == "" then
-            return
-        end
-
         if synced_lyrics and synced_lyrics ~= "" then
             local lines = {}
-            for line in string.gmatch(synced_lyrics, "(.-)\n") do
+            for line in string.gmatch(synced_lyrics .. "\n", "(.-)\n") do
                 line = string.gsub(line, "\r", "")
-                local m, sec, text = string.match(line, "%[(%d+)%:(%d+%.%d+)%]%s*(.*)")
+                local m, sec, text = string.match(line, "%[(%d+)%:(%d+%.?%d*)%]%s*(.*)")
                 if m and sec then
                     local time_in_sec = tonumber(m) * 60 + tonumber(sec)
                     table.insert(lines, {
@@ -221,10 +267,15 @@ function create_and_inject_srt(path, plain_lyrics, synced_lyrics, fallback_msg)
         end
 
         if srt_content == "" then
-            local clean_text = string.gsub(plain_lyrics, "<br%s*/?>", "\r\n")
+            if not plain_lyrics or plain_lyrics == "" then
+                log_msg("ERROR", "No usable lyrics in LRCLIB response.")
+                return
+            end
+            -- A blank line would end the SRT cue and hide the remaining verses
+            local clean_text = string.gsub(trim(plain_lyrics), "%s*\n%s*", "\r\n")
             srt_content = "1\r\n"
             srt_content = srt_content .. seconds_to_srt_time(0) .. " --> " .. seconds_to_srt_time(duration) .. "\r\n"
-            srt_content = srt_content .. trim(clean_text) .. "\r\n\r\n"
+            srt_content = srt_content .. clean_text .. "\r\n\r\n"
         end
     end
 
@@ -258,6 +309,11 @@ function fetch_lrclib(title_x, artist_x)
 
         local s = vlc.stream(url)
         if not s then
+            -- vlc.stream() hides the HTTP status, so a 404 looks like a connection failure
+            if vlc.stream("https://lrclib.net/") then
+                log_msg("DEBUG", "LRCLIB is reachable but returned no result.")
+                return "not_found", nil, nil
+            end
             log_msg("ERROR", "Failed to open network stream.")
             return "network", nil, nil
         end
@@ -286,10 +342,7 @@ function fetch_lrclib(title_x, artist_x)
             end
             data = data .. chunk
 
-            local open_braces = select(2, string.gsub(data, "{", ""))
-            local close_braces = select(2, string.gsub(data, "}", ""))
-
-            if open_braces > 0 and open_braces == close_braces then
+            if is_complete_json(data) then
                 log_msg("DEBUG", "Full JSON payload detected. Breaking Keep-Alive block.")
                 break
             end
@@ -300,25 +353,8 @@ function fetch_lrclib(title_x, artist_x)
             return "not_found", nil, nil
         end
 
-        data = string.gsub(data, '\\"', "'")
-        local syn = string.match(data, '"syncedLyrics"%s*:%s*"(.-)"')
-        local pln = string.match(data, '"plainLyrics"%s*:%s*"(.-)"')
-
-        if syn == "null" or syn == "" then
-            syn = nil
-        end
-        if pln == "null" or pln == "" then
-            pln = nil
-        end
-
-        if syn then
-            syn = string.gsub(syn, "\\r", "")
-            syn = string.gsub(syn, "\\n", "\n")
-        end
-        if pln then
-            pln = string.gsub(pln, "\\r", "")
-            pln = string.gsub(pln, "\\n", "\n")
-        end
+        local syn = json_string_field(data, "syncedLyrics")
+        local pln = json_string_field(data, "plainLyrics")
 
         return nil, pln, syn
     end)
@@ -340,21 +376,26 @@ function input_changed()
             current_target_item = get_item_id(i)
         end
     end
+    if is_playing then
+        update_lyrics()
+    end
     return true
 end
 
-function playing_changed()
-    local state = nil
-    if vlc.playlist then
+function playing_changed(input_state)
+    if input_state then
+        is_playing = input_state == INPUT_STATE_PLAYING
+        if input_state == INPUT_STATE_END then
+            last_fetched_item = nil
+        end
+    elseif vlc.playlist then
         local s, status = pcall(function()
             return vlc.playlist.status()
         end)
-        if s then
-            state = status
-        end
+        is_playing = s and status == "playing"
     end
 
-    if state == "playing" then
+    if is_playing then
         update_lyrics()
     end
     return true
@@ -383,10 +424,7 @@ function update_lyrics()
 
     local start_item_str = get_item_id(item)
 
-    if start_item_str ~= current_target_item then
-        log_msg("WARN", "Aborted pre-fetch: item mismatch.")
-        return false
-    end
+    current_target_item = start_item_str
 
     if start_item_str == last_fetched_item then
         return true
@@ -445,7 +483,7 @@ function update_lyrics()
         else
             create_and_inject_srt(err_path, nil, nil, "Network connection error")
         end
-    elseif err_code == "not_found" or not plain_lrc or plain_lrc == "" then
+    elseif err_code == "not_found" or not (plain_lrc or synced_lrc) then
         log_msg("INFO", "Lyrics not found on LRCLIB. Reusing static not-found subtitle.")
         local nf_err_key = generate_hash("error_notfound")
         local err_path = temp_dir .. sep .. "lyricsub_" .. nf_err_key .. ".srt"
@@ -456,8 +494,7 @@ function update_lyrics()
         end
     else
         log_msg("INFO", "Lyrics found successfully. Saving to local cache (" .. cache_key .. ").")
-        local formatted_plain = string.gsub(plain_lrc, "\n", "<br>")
-        create_and_inject_srt(cache_path, formatted_plain, synced_lrc, false)
+        create_and_inject_srt(cache_path, plain_lrc, synced_lrc, false)
     end
 
     last_fetched_item = start_item_str
@@ -473,12 +510,8 @@ function get_title()
         end
         local name = item:name()
         if name then
-            local filename = string.gsub(name, "^(.+)%.%w+$", "%1")
-            local pos = filename:find("-")
-            if pos then
-                return trim(filename:sub(pos + 1))
-            end
-            return filename
+            local _, title = split_artist_title(name)
+            return title
         end
     end
     return ""
@@ -493,11 +526,7 @@ function get_artist()
         end
         local name = item:name()
         if name then
-            local filename = string.gsub(name, "^(.+)%.%w+$", "%1")
-            local pos = filename:find("-")
-            if pos then
-                return trim(filename:sub(1, pos - 1))
-            end
+            return (split_artist_title(name))
         end
     end
     return ""

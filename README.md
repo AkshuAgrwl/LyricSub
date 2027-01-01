@@ -1,6 +1,6 @@
 # LyricSub
 
-A lightweight, headless background extension for VLC Media Player that automatically fetches synchronized lyrics from LRCLIB and injects them as subtitles in real time.
+A lightweight background extension for VLC Media Player that automatically fetches synchronized lyrics from LRCLIB and injects them as subtitles in real time.
 
 Uses **LRCLIB (https://lrclib.net/)**, a free and open source database for plain and synchronized song lyrics.
 
@@ -28,9 +28,20 @@ Due to the limitations of VLC, subtitles are not visible with audio files. A wor
 1. In the header, go to **Audio** -> **Visualizations**.
 2. Choose any visualization (eg. `Spectrometer`).
 
+Without a visualization, LyricSub adds the lyrics but leaves them unselected, because VLC stalls when it has nowhere to draw them. If you turn one on mid-song, pause and resume to show the lyrics. If you turn it off mid-song, disable the subtitle track too.
+
 The extension supports Intelligent Matching, i.e., it can use the embedded ID3 tags in audio file (like an `.mp3` or `.flac`) to fetch the artist and title. If the file lacks metadata or tag, it fallbacks to filename search. The format of filename should follow:
 
 #### `<Artist> - <Title>.<ext>` (Example: `Linkin Park - Numb.mp3`)
+
+## Fixing wrong or missing lyrics
+
+Once enabled, **View** -> **LyricSub** has two options:
+
+- **Find lyrics manually...** opens a window where you can edit the title and artist, search LRCLIB and pick a result with **Use this**. Your choice is remembered in the cache for that song. A local `.lrc` file still takes priority the next time it plays.
+- **Reload lyrics** looks the current song up again, replacing the cached lyrics (including a manual choice) if new ones are found.
+
+To turn the extension off, use **Deactivate** in the same menu.
 
 ## How lyrics are found
 

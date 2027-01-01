@@ -4,8 +4,24 @@
 -- the Free Software Foundation.
 local current_target_item = nil
 local last_fetched_item = nil
+local last_fetched_time = 0
 local is_playing = false
+local hidden_subtitle_path = nil
+local handled_item_id = nil
+local handled_playlist_id = nil
+local target_playlist_id = nil
+local lookup_deadline = 0
+local network_retry_time = 0
 local log_file_path = ""
+
+local dialog = nil
+local dialog_visible = false
+local dialog_item_id = nil
+local dialog_records = {}
+local title_input, artist_input, result_list, status_label = nil, nil, nil, nil
+
+local MENU_FIND_LYRICS = 1
+local MENU_RELOAD_LYRICS = 2
 
 -- Values of VLC 3's input_state_e, passed to playing_changed()
 local INPUT_STATE_PLAYING = 2
@@ -13,6 +29,13 @@ local INPUT_STATE_END = 4
 
 local LRCLIB_URL = "https://lrclib.net/"
 local READ_SIZE_BYTES = 2048
+-- VLC's window can freeze while a callback runs, so lookups must stay short
+local MAX_LOOKUP_TIME_S = 6
+local NETWORK_RETRY_DELAY_S = 60
+local MAX_ACTIVATION_LOOKUPS = 3
+local DUPLICATE_EVENT_TIME_S = 2
+local DOWNLOAD_NAME = "lyricsub_download"
+local DOWNLOAD_POLL_TIME_S = 0.02
 local MAX_DURATION_DIFFERENCE_S = 3
 local DEFAULT_DURATION_S = 240
 local MAX_LINE_DURATION_S = 15
@@ -78,17 +101,11 @@ local function split_json_objects(json)
     return objects
 end
 
-local function is_complete_json(data)
-    local structure = data:gsub("\\.", ""):gsub('"[^"]*"', ""):gsub('".*$', "")
-    local _, opened = structure:gsub("[{%[]", "")
-    local _, closed = structure:gsub("[}%]]", "")
-    return opened > 0 and opened == closed
-end
-
 local function parse_lrclib_record(json)
     return {
         title = json_string_field(json, "trackName") or "",
         artist = json_string_field(json, "artistName") or "",
+        album = json_string_field(json, "albumName") or "",
         duration_s = tonumber(json:match('"duration"%s*:%s*([%d%.]+)')),
         instrumental = json:find('"instrumental"%s*:%s*true') ~= nil,
         synced = json_string_field(json, "syncedLyrics"),
@@ -149,6 +166,14 @@ local function share_artist_word(artist_a, artist_b)
     return normalize(artist_a) == normalize(artist_b)
 end
 
+local function get_match_score(record, duration_s)
+    local type_penalty = record.synced and 0 or record.plain and 10 or 20
+    if not record.duration_s or not duration_s then
+        return type_penalty
+    end
+    return type_penalty + math.abs(record.duration_s - duration_s)
+end
+
 local function pick_search_result(json, title, artist, duration_s)
     local wanted_title = normalize(clean_title(title))
     local best, best_score = nil, nil
@@ -157,8 +182,7 @@ local function pick_search_result(json, title, artist, duration_s)
         local difference_s = record.duration_s and math.abs(record.duration_s - duration_s)
         if has_result(record) and difference_s and difference_s <= MAX_DURATION_DIFFERENCE_S and
             normalize(clean_title(record.title)) == wanted_title and share_artist_word(record.artist, artist) then
-            local type_penalty = record.synced and 0 or record.plain and 10 or 20
-            local score = type_penalty + difference_s
+            local score = get_match_score(record, duration_s)
             if not best or score < best_score then
                 best, best_score = record, score
             end
@@ -219,6 +243,29 @@ local function current_item()
     return success and item or nil
 end
 
+local function current_playlist_id()
+    local success, id = pcall(function()
+        return vlc.playlist.current()
+    end)
+    return success and id or nil
+end
+
+local function start_lookup(item_id)
+    current_target_item = item_id
+    target_playlist_id = current_playlist_id()
+    lookup_deadline = os.time() + MAX_LOOKUP_TIME_S
+end
+
+local function mark_fetched(item_id)
+    last_fetched_item = item_id
+    last_fetched_time = os.time()
+end
+
+-- VLC keeps vlc.input.item() unchanged during a callback, but the playlist moves on
+local function has_track_changed()
+    return get_item_id(current_item()) ~= current_target_item or current_playlist_id() ~= target_playlist_id
+end
+
 local function get_duration_s(item)
     local success, duration_s = pcall(function()
         return item:duration()
@@ -249,7 +296,7 @@ function descriptor()
         url = 'https://github.com/AkshuAgrwl/LyricSub',
         description = "A VLC Media Player extension that automatically fetches and injects synchronized lyrics via LRCLIB as subtitles.",
         shortdesc = "LyricSub",
-        capabilities = {"input-listener", "meta-listener", "playing-listener"}
+        capabilities = {"menu", "input-listener", "meta-listener", "playing-listener"}
     }
 end
 
@@ -315,12 +362,21 @@ end
 
 function activate()
     init_logger()
-    playing_changed()
+    -- VLC sends no events until activate() returns, so check for skipped tracks here
+    for _ = 1, MAX_ACTIVATION_LOOKUPS do
+        playing_changed()
+        if not is_playing or not has_track_changed() then
+            break
+        end
+    end
     return true
 end
 
 function close()
-    vlc.deactivate()
+    if dialog then
+        dialog:hide()
+    end
+    dialog_visible = false
 end
 
 function deactivate()
@@ -365,12 +421,41 @@ function file_exists(path)
     return false
 end
 
+local function get_variable(get_object, name)
+    local success, value = pcall(function()
+        return vlc.var.get(get_object(), name)
+    end)
+    return success and value or nil
+end
+
+-- Without a visualization or video, VLC blocks for seconds on every selected subtitle line,
+-- which freezes skipping, stopping and quitting
+local function can_show_subtitles()
+    local success, vout = pcall(function()
+        return vlc.object.vout()
+    end)
+    if success and vout then
+        return true
+    end
+    local visualization = get_variable(vlc.object.aout, "audio-visual")
+    if visualization and visualization ~= "" and visualization ~= "none" then
+        return true
+    end
+    local video_track = get_variable(vlc.object.input, "video-es")
+    return type(video_track) == "number" and video_track >= 0
+end
+
 function inject_file(path)
     if vlc.input and vlc.input.add_subtitle then
+        local is_visible = can_show_subtitles()
         local success, err = pcall(function()
-            vlc.input.add_subtitle(path, true)
+            vlc.input.add_subtitle(path, is_visible)
         end)
         if success then
+            hidden_subtitle_path = not is_visible and path or nil
+            if not is_visible then
+                log_msg("WARN", "No visualization or video to show lyrics on. Subtitle added but not selected.")
+            end
             log_msg("INFO", "Injected subtitle successfully at: " .. path)
         else
             log_msg("ERROR", "Failed to inject subtitle: " .. tostring(err))
@@ -414,13 +499,25 @@ local function write_and_inject_srt(path, srt_content)
         f:write(srt_content)
         f:close()
         inject_file(path)
-    else
-        log_msg("ERROR", "Could not write temp subtitle file to: " .. path)
+        return true
     end
+    log_msg("ERROR", "Could not write temp subtitle file to: " .. path)
+    return false
 end
 
 local function get_srt_path(key)
     return get_temp_dir() .. get_path_separator() .. "lyricsub_" .. generate_hash(key) .. ".srt"
+end
+
+local function get_cache_path(item_id, title, artist, duration_s)
+    if title == "" or artist == "" then
+        return get_srt_path("item|" .. item_id)
+    end
+    local key = artist .. "|" .. title
+    if duration_s then
+        key = key .. "|" .. math.floor(duration_s + 0.5)
+    end
+    return get_srt_path(key)
 end
 
 local function show_message(key, text)
@@ -443,41 +540,78 @@ function url_encode(str)
     return string.gsub(str, " ", "%%20")
 end
 
-local function request_lrclib(path)
-    if get_item_id(current_item()) ~= current_target_item then
-        log_msg("WARN", "Track changed before request. Aborting lookup.")
-        return "aborted", nil
+local function has_node(message, name)
+    if message.name == name then
+        return true
     end
+    for _, child in ipairs(message.children or {}) do
+        if has_node(child, name) then
+            return true
+        end
+    end
+    return false
+end
+
+local function read_file(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local data = f:read("*a")
+    f:close()
+    return data
+end
+
+local function wait_briefly()
+    local end_time = os.clock() + DOWNLOAD_POLL_TIME_S
+    while os.clock() < end_time do
+    end
+end
+
+-- vlc.stream() cannot time out, and VLC deadlocks if a callback blocks for 10 seconds.
+-- VLM downloads in the background, so a stuck request can be cancelled.
+local function request_lrclib(path)
     if vlc.keep_alive then
         vlc.keep_alive()
     end
-
     local url = LRCLIB_URL .. path
+    local download_path = get_temp_dir() .. get_path_separator() .. DOWNLOAD_NAME .. ".tmp"
+    os.remove(download_path)
+
     log_msg("DEBUG", "Request URL: " .. url)
-    local s = vlc.stream(url)
-    if not s then
+    local vlm = vlc.vlm()
+    vlm:execute_command("del " .. DOWNLOAD_NAME)
+    vlm:execute_command("new " .. DOWNLOAD_NAME .. " broadcast enabled")
+    local setup = "setup " .. DOWNLOAD_NAME
+    vlm:execute_command(setup .. ' input "' .. url .. '"')
+    vlm:execute_command(setup .. " option demux=dump")
+    vlm:execute_command(setup .. " option no-interact")
+    vlm:execute_command(setup .. ' option demuxdump-file="' .. download_path:gsub("\\", "/") .. '"')
+    vlm:execute_command("control " .. DOWNLOAD_NAME .. " play")
+
+    local err_code = nil
+    while has_node(vlm:execute_command("show " .. DOWNLOAD_NAME), "instance") do
+        if has_track_changed() then
+            log_msg("WARN", "Track changed during download. Aborting lookup.")
+            err_code = "aborted"
+            break
+        elseif os.time() >= lookup_deadline then
+            log_msg("WARN", "Lookup is taking too long. Aborting.")
+            err_code = "unavailable"
+            break
+        end
+        wait_briefly()
+    end
+    vlm:execute_command("del " .. DOWNLOAD_NAME)
+
+    local data = read_file(download_path)
+    os.remove(download_path)
+    if err_code then
+        return err_code, nil
+    elseif not data or data == "" then
         return "unavailable", nil
     end
-
-    local chunks = {}
-    while true do
-        if get_item_id(current_item()) ~= current_target_item then
-            log_msg("WARN", "Track changed during download. Aborting stream read.")
-            return "aborted", nil
-        end
-
-        local chunk = s:read(READ_SIZE_BYTES)
-        if not chunk or chunk == "" then
-            break
-        end
-        table.insert(chunks, chunk)
-
-        -- Keep-Alive connections may not signal the end of the response
-        if chunk:find("[}%]]%s*$") and is_complete_json(table.concat(chunks)) then
-            break
-        end
-    end
-    return nil, table.concat(chunks)
+    return nil, data
 end
 
 local function get_lrclib_record(title, artist, duration_s)
@@ -529,11 +663,14 @@ local function find_lrclib_record(title, artist, duration_s)
         is_reachable = is_reachable or err_code == "not_found"
     end
 
-    -- vlc.stream() hides the HTTP status, so a 404 looks like a connection failure
-    if is_reachable or vlc.stream(LRCLIB_URL) then
-        return "not_found", nil
+    -- VLC hides the HTTP status, so a 404 looks like a connection failure
+    if not is_reachable then
+        err_code = request_lrclib("")
+        if err_code then
+            return err_code == "aborted" and "aborted" or "network", nil
+        end
     end
-    return "network", nil
+    return "not_found", nil
 end
 
 local function fetch_lrclib(title, artist, duration_s)
@@ -589,18 +726,190 @@ local function inject_local_lrc(item_id, duration_s)
     return true
 end
 
+local function set_status(text)
+    status_label:set_text(text)
+    dialog:update()
+end
+
+local function fill_dialog(status)
+    dialog_item_id = get_item_id(current_item())
+    dialog_records = {}
+    title_input:set_text(clean_title(get_title()))
+    artist_input:set_text(clean_artist(get_artist()))
+    result_list:clear()
+    set_status(status)
+end
+
+local function refill_if_song_changed()
+    if get_item_id(current_item()) == dialog_item_id then
+        return false
+    end
+    fill_dialog("The song changed. Search again for this one.")
+    return true
+end
+
+local function describe_record(record)
+    local parts = {record.artist .. " - " .. record.title}
+    if record.album ~= "" then
+        table.insert(parts, record.album)
+    end
+    if record.duration_s then
+        table.insert(parts, string.format("%d:%02d", math.floor(record.duration_s / 60),
+            math.floor(record.duration_s % 60)))
+    end
+    table.insert(parts, record.synced and "synced" or "not synced")
+    return table.concat(parts, " | ")
+end
+
+local function search_records(title, artist)
+    local path = "api/search?track_name=" .. url_encode(title)
+    if artist ~= "" then
+        path = path .. "&artist_name=" .. url_encode(artist)
+    end
+    local err_code, data = request_lrclib(path)
+    if err_code then
+        return err_code, nil
+    end
+    local records = {}
+    for _, object in ipairs(split_json_objects(data)) do
+        local record = parse_lrclib_record(object)
+        if record.synced or record.plain then
+            table.insert(records, record)
+        end
+    end
+    return nil, records
+end
+
+local function on_search_click()
+    if refill_if_song_changed() then
+        return
+    end
+    local title = trim(title_input:get_text())
+    if title == "" then
+        set_status("Enter a title to search.")
+        return
+    end
+
+    dialog_records = {}
+    result_list:clear()
+    set_status("Searching...")
+    start_lookup(dialog_item_id)
+    local success, err_code, records = pcall(search_records, title, trim(artist_input:get_text()))
+    if not success then
+        log_msg("ERROR", "Exception during manual search: " .. tostring(err_code))
+        set_status("Search failed. See the log for details.")
+        return
+    elseif err_code == "aborted" then
+        refill_if_song_changed()
+        return
+    elseif err_code then
+        log_msg("ERROR", "Manual search could not reach LRCLIB.")
+        set_status("Could not reach LRCLIB. Try again later.")
+        return
+    end
+
+    local item = current_item()
+    local duration_s = item and get_duration_s(item)
+    table.sort(records, function(a, b)
+        return get_match_score(a, duration_s) < get_match_score(b, duration_s)
+    end)
+    dialog_records = records
+    for i, record in ipairs(records) do
+        result_list:add_value(describe_record(record), i)
+    end
+    if #records == 0 then
+        set_status("No lyrics found. Try a shorter title or an empty artist.")
+    else
+        set_status(#records .. " found, best match first. Select one and click Use this.")
+    end
+end
+
+local function on_use_click()
+    if refill_if_song_changed() then
+        return
+    end
+    local item = current_item()
+    if not item then
+        set_status("Play a song first.")
+        return
+    end
+    local record = dialog_records[next(result_list:get_selection())]
+    if not record then
+        set_status("Select a result first.")
+        return
+    end
+
+    local duration_s = get_duration_s(item)
+    local srt_content = build_lyrics_srt(record.synced, record.plain, duration_s)
+    if srt_content == "" then
+        set_status("This result has no usable lyrics.")
+        return
+    end
+    log_msg("INFO", "Manually selected: " .. describe_record(record))
+    local cache_path = get_cache_path(dialog_item_id, get_title(), get_artist(), duration_s)
+    if write_and_inject_srt(cache_path, srt_content) then
+        mark_fetched(dialog_item_id)
+        set_status("Lyrics applied and remembered for this song.")
+    else
+        set_status("Could not save the lyrics. See the log for details.")
+    end
+end
+
+local function show_dialog()
+    if not dialog then
+        dialog = vlc.dialog("LyricSub - Find lyrics")
+        -- Position arguments: column, row, column span, row span
+        dialog:add_label("Title:", 1, 1, 1, 1)
+        title_input = dialog:add_text_input("", 2, 1, 3, 1)
+        dialog:add_label("Artist:", 1, 2, 1, 1)
+        artist_input = dialog:add_text_input("", 2, 2, 3, 1)
+        dialog:add_button("Search", on_search_click, 4, 3, 1, 1)
+        result_list = dialog:add_list(1, 4, 4, 1)
+        status_label = dialog:add_label("", 1, 5, 4, 1)
+        dialog:add_button("Use this", on_use_click, 3, 6, 1, 1)
+        dialog:add_button("Close", close, 4, 6, 1, 1)
+    end
+    dialog:show()
+    dialog_visible = true
+    fill_dialog(current_item() and "Edit the title or artist if needed, then search." or "Play a song first.")
+end
+
+function menu()
+    return {
+        [MENU_FIND_LYRICS] = "Find lyrics manually...",
+        [MENU_RELOAD_LYRICS] = "Reload lyrics"
+    }
+end
+
+function trigger_menu(id)
+    if id == MENU_FIND_LYRICS then
+        show_dialog()
+    elseif id == MENU_RELOAD_LYRICS then
+        log_msg("INFO", "Reloading lyrics.")
+        last_fetched_item = nil
+        update_lyrics(true)
+    end
+end
+
 function input_changed()
     collectgarbage()
+    handled_item_id = nil
     if is_playing then
         update_lyrics()
     end
     return true
 end
 
+-- After a skip, VLC can report the new track as playing before it switches vlc.input.item()
+local function is_previous_track()
+    return get_item_id(current_item()) == handled_item_id and current_playlist_id() ~= handled_playlist_id
+end
+
 function playing_changed(input_state)
     if input_state then
         is_playing = input_state == INPUT_STATE_PLAYING
-        if input_state == INPUT_STATE_END then
+        -- VLC reports each track change twice; only a later end means the song is being replayed
+        if input_state == INPUT_STATE_END and os.time() - last_fetched_time > DUPLICATE_EVENT_TIME_S then
             last_fetched_item = nil
         end
     elseif vlc.playlist then
@@ -610,8 +919,11 @@ function playing_changed(input_state)
         is_playing = s and status == "playing"
     end
 
-    if is_playing then
+    if is_playing and not is_previous_track() then
         update_lyrics()
+        if dialog_visible then
+            refill_if_song_changed()
+        end
     end
     return true
 end
@@ -623,41 +935,48 @@ end
 function meta_changed()
 end
 
-function update_lyrics()
+function update_lyrics(skip_cache)
     local item = current_item()
     if not item then
         return false
     end
 
     local item_id = get_item_id(item)
-    current_target_item = item_id
+    start_lookup(item_id)
+    handled_item_id, handled_playlist_id = item_id, target_playlist_id
     if item_id == last_fetched_item then
+        if hidden_subtitle_path and can_show_subtitles() then
+            inject_file(hidden_subtitle_path)
+        end
         return true
     end
 
     local duration_s = get_duration_s(item)
     if inject_local_lrc(item_id, duration_s) then
-        last_fetched_item = item_id
+        mark_fetched(item_id)
         return true
     end
 
     local title = get_title()
     local artist = get_artist()
+    local cache_path = get_cache_path(item_id, title, artist, duration_s)
+    if not skip_cache and file_exists(cache_path) then
+        log_msg("INFO", "Found cached lyrics for " .. artist .. " - " .. title .. ". Bypassing LRCLIB.")
+        inject_file(cache_path)
+        mark_fetched(item_id)
+        return true
+    end
+
     if title == "" or artist == "" then
-        log_msg("WARN", "Missing metadata. Cannot fetch or cache.")
+        log_msg("WARN", "Missing metadata. Cannot fetch lyrics.")
         return false
     end
 
-    local cache_key = artist .. "|" .. title
-    if duration_s then
-        cache_key = cache_key .. "|" .. math.floor(duration_s + 0.5)
-    end
-    local cache_path = get_srt_path(cache_key)
-    if file_exists(cache_path) then
-        log_msg("INFO", "Found cached lyrics for " .. artist .. " - " .. title .. ". Bypassing LRCLIB.")
-        inject_file(cache_path)
-        last_fetched_item = item_id
-        return true
+    if not skip_cache and os.time() < network_retry_time then
+        log_msg("WARN", "LRCLIB was unreachable a moment ago. Skipping lookup.")
+        show_message("error_network", "Network connection error")
+        mark_fetched(item_id)
+        return false
     end
 
     log_msg("INFO", "Fetching lyrics for: " .. artist .. " - " .. title)
@@ -665,7 +984,7 @@ function update_lyrics()
     if err_code == "aborted" then
         return false
     end
-    if get_item_id(current_item()) ~= item_id then
+    if has_track_changed() then
         log_msg("ERROR", "Injection aborted to prevent crash: Track changed during network download.")
         return false
     end
@@ -679,13 +998,14 @@ function update_lyrics()
         show_message("instrumental", "Instrumental")
     elseif err_code == "network" or err_code == "error" then
         log_msg("ERROR", "Could not reach LRCLIB.")
+        network_retry_time = os.time() + NETWORK_RETRY_DELAY_S
         show_message("error_network", "Network connection error")
     else
         log_msg("INFO", "Lyrics not found on LRCLIB.")
         show_message("error_notfound", "Lyrics not found")
     end
 
-    last_fetched_item = item_id
+    mark_fetched(item_id)
     return true
 end
 

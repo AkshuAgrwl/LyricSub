@@ -1,6 +1,6 @@
 # Agent Rules
 
-LyricSub: a headless VLC Lua extension that fetches synced lyrics from LRCLIB and injects them as subtitles. All code is in `lyricsub.lua`; `archive/` is old, gitignored code (reference only, never edit).
+LyricSub: a VLC Lua extension that fetches synced lyrics from LRCLIB and injects them as subtitles. All code is in `lyricsub.lua`; `archive/` is old, gitignored code (reference only, never edit).
 
 Public docs: `README.md`.
 
@@ -38,7 +38,10 @@ Public docs: `README.md`.
 
 - Target VLC 3.x and Lua 5.1 syntax: no `goto`, integer division, or bitwise operators.
 - Guard `vlc.*` objects that may be nil and wrap calls that may throw in `pcall`; log the failure.
-- Callbacks must return quickly; blocking work can hang VLC's UI. Keep network reads abortable.
+- Callbacks hold a lock that VLC's UI waits on, and VLC deadlocks if one blocks for 10 seconds. Keep them short.
+- Use `request_lrclib` (VLM download with a deadline) for network access, never `vlc.stream()`, which cannot time out.
+- Never select a subtitle track when there is no video output: VLC blocks up to 6 seconds per line.
+- VLC reports each track change twice, and `vlc.input.item()` can lag behind the playlist.
 - The track can change during a fetch: re-check the current item before injecting subtitles.
 - Callbacks can fire repeatedly for one track: keep fetch and injection idempotent.
 - Support Windows, Linux, and macOS: use the existing platform, temp dir, and path separator helpers.
@@ -47,7 +50,8 @@ Public docs: `README.md`.
 
 ## User-Facing Output
 
-- The extension is headless; don't add dialogs unless asked.
+- Lyrics load automatically; the only UI is the menu and the "Find lyrics" window. Don't add more UI unless asked.
+- VLC allows one dialog per extension: hide and reuse it. `dialog:delete()` blocks on VLC's UI thread.
 - Subtitles must be valid SRT (UTF-8, increasing times). Keep on-screen messages short.
 - Handle synced, plain-only, not-found, and network-error cases.
 
